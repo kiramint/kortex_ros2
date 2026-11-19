@@ -181,7 +181,7 @@ private:
     robot_state_rate_ = declare_parameter<double>("robot_state_publish_rate", 50.0);
     speedj_timeout_ = declare_parameter<double>("speedj_timeout", 0.1);
     torque_timeout_ = declare_parameter<double>("torque_timeout", 0.05);
-    servoj_dt_ = declare_parameter<double>("servoj_dt", 0.001);
+    servoj_dt_ = declare_parameter<double>("servoj_dt", 0.03);
     servoj_lookahead_ = declare_parameter<double>("servoj_lookahead_time", 0.1);
     servoj_gain_ = declare_parameter<double>("servoj_gain", 300.0);
     default_goal_tolerance_ = declare_parameter<double>("default_goal_tolerance", 0.01);
@@ -717,10 +717,11 @@ private:
       pending = pending_servoj_;
       servoj_sequence_ = pending_servoj_.sequence;
     }
-    const double dt = pending.dt > 0.0 ? pending.dt : servoj_dt_;
-    const double lookahead = pending.lookahead_time > 0.0 ? pending.lookahead_time : servoj_lookahead_;
-    const double gain = pending.gain > 0.0 ? pending.gain : servoj_gain_;
-    servoj_.set_target(pending.values, now_sec, dt, lookahead, gain);
+    const auto parameters = resolve_servoj_parameters(
+      {pending.dt, pending.lookahead_time, pending.gain},
+      {servoj_dt_, servoj_lookahead_, servoj_gain_});
+    servoj_.set_target(
+      pending.values, now_sec, parameters.dt, parameters.lookahead_time, parameters.gain);
   }
 
   std::vector<double> take_speed(double now_sec)
@@ -1001,7 +1002,7 @@ private:
   double robot_state_rate_{50.0};
   double speedj_timeout_{0.1};
   double torque_timeout_{0.05};
-  double servoj_dt_{0.001};
+  double servoj_dt_{0.03};
   double servoj_lookahead_{0.1};
   double servoj_gain_{300.0};
   double default_goal_tolerance_{0.01};

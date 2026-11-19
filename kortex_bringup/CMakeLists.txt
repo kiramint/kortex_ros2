@@ -75,5 +75,9 @@ if(BUILD_TESTING)
 endif()
 
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
+install(PROGRAMS
+  scripts/servoj_wrist_reciprocate.py
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 ament_package()

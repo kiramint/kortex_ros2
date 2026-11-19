@@ -6,6 +6,17 @@
 namespace kortex_bringup
 {
 
+struct ServoJParameters
+{
+  double dt{0.03};
+  double lookahead_time{0.1};
+  double gain{300.0};
+};
+
+// Resolve each field independently. Valid topic values always take precedence.
+ServoJParameters resolve_servoj_parameters(
+  const ServoJParameters & requested, const ServoJParameters & defaults);
+
 // Software stand-in for UR servoj, running on the 1 kHz position interface.
 // dt is the execution time of one target. lookahead_time smooths the blend.
 // gain scales the tracking time constant: at gain 300, tau equals lookahead_time.
@@ -38,7 +49,7 @@ private:
   std::vector<double> q_blend_start_;
   std::vector<double> q_target_;
   double t0_{0.0};
-  double dt_{0.001};
+  double dt_{0.03};
   double lookahead_time_{0.1};
   double gain_{300.0};
   bool have_target_{false};

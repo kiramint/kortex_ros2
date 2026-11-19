@@ -6,6 +6,18 @@
 namespace kortex_bringup
 {
 
+ServoJParameters resolve_servoj_parameters(
+  const ServoJParameters & requested, const ServoJParameters & defaults)
+{
+  const auto select = [](double value, double fallback) {
+      return std::isfinite(value) && value > 0.0 ? value : fallback;
+    };
+  return {
+    select(requested.dt, defaults.dt),
+    select(requested.lookahead_time, defaults.lookahead_time),
+    select(requested.gain, defaults.gain)};
+}
+
 void ServoJController::reset(const std::vector<double> & position)
 {
   q_command_ = position;
@@ -24,12 +36,23 @@ void ServoJController::set_target(
   if (q_command_.size() != target.size()) {
     reset(target);
   }
-  q_blend_start_ = q_command_;
+  if (have_target_) {
+    // Continue from the previous interpolated reference, not the lagging
+    // filtered output. Restarting at q_command_ would drive the filter's
+    // position error (and hence velocity) to zero on every incoming packet.
+    const double u = std::clamp((now_sec - t0_) / dt_, 0.0, 1.0);
+    for (std::size_t i = 0; i < target.size(); ++i) {
+      q_blend_start_[i] += u * (q_target_[i] - q_blend_start_[i]);
+    }
+  } else {
+    q_blend_start_ = q_command_;
+  }
   q_target_ = target;
   t0_ = now_sec;
-  dt_ = dt > 0.0 ? dt : 0.001;
-  lookahead_time_ = lookahead_time > 0.0 ? lookahead_time : 0.1;
-  gain_ = gain > 0.0 ? gain : 300.0;
+  const auto parameters = resolve_servoj_parameters({dt, lookahead_time, gain}, {});
+  dt_ = parameters.dt;
+  lookahead_time_ = parameters.lookahead_time;
+  gain_ = parameters.gain;
   have_target_ = true;
 }
 
