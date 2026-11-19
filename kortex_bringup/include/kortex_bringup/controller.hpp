@@ -22,6 +22,7 @@ enum class CommandMode
   Position,
   Velocity,
   Torque,
+  CartesianImpedance,
 };
 
 class PositionController

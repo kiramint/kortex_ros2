@@ -41,6 +41,7 @@ Kinova::Api::ActuatorConfig::ControlMode to_kortex_mode(CommandMode mode)
     case CommandMode::Velocity:
       return Mode::VELOCITY;
     case CommandMode::Torque:
+    case CommandMode::CartesianImpedance:
       return Mode::TORQUE;
     case CommandMode::Position:
     default:
@@ -54,6 +55,8 @@ CycleFeedback from_feedback(const Kinova::Api::BaseCyclic::Feedback & feedback)
   out.frame_id = feedback.frame_id();
   if (feedback.has_base()) {
     const auto & base = feedback.base();
+    out.base_fault_a = base.fault_bank_a();
+    out.base_fault_b = base.fault_bank_b();
     out.tool_pose_x = base.tool_pose_x();
     out.tool_pose_y = base.tool_pose_y();
     out.tool_pose_z = base.tool_pose_z();
@@ -274,6 +277,16 @@ void HardwareClient::clear_faults()
     impl_->base->ClearFaults();
   } catch (const std::runtime_error &) {
     throw;
+  } catch (...) {
+    throw std::runtime_error(current_exception_text());
+  }
+}
+
+void HardwareClient::emergency_stop()
+{
+  std::lock_guard<std::mutex> lock(impl_->tcp_mutex);
+  try {
+    impl_->base->ApplyEmergencyStop();
   } catch (...) {
     throw std::runtime_error(current_exception_text());
   }

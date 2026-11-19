@@ -15,7 +15,8 @@ def generate_launch_description():
     ])
     return LaunchDescription([
         DeclareLaunchArgument("robot_ip", default_value="192.168.1.10"),
-        DeclareLaunchArgument("control_mode", default_value="position"),
+        DeclareLaunchArgument("control_mode", default_value="position",
+            choices=["position", "velocity", "cartesian_impedance"]),
         Node(
             package="kortex_bringup",
             executable="kortex_driver",
@@ -49,6 +50,27 @@ def generate_launch_description():
                     "servoj_lookahead_time": 0.1,
                     "servoj_gain": 300.0,
                     "default_goal_tolerance": 0.01,  # rad
+
+                    # ServoL：位置模式经 IK，阻抗模式直接使用笛卡尔目标。
+                    "servol_dt": 0.03,
+                    "servol_lookahead_time": 0.1,
+                    "servol_gain": 300.0,
+                    "urdf_path": PathJoinSubstitution([
+                        FindPackageShare("kortex_bringup"), "urdf", "gen3_2f85.urdf",
+                    ]),
+                    "base_frame": "gen3_base_link",
+                    "control_frame": "gen3_end_effector_link",
+                    "cartesian_stiffness": [500.0, 500.0, 500.0, 100.0, 100.0, 100.0],
+                    "cartesian_damping": [20.0, 20.0, 20.0, 4.472135955, 4.472135955, 4.472135955],
+                    "nullspace_stiffness": 5.0,
+                    "nullspace_damping": 4.472135955,
+                    "pseudoinverse_damping": 0.0001,
+                    "impedance_clear_faults_on_startup": True,
+                    "ik_max_iterations": 12,
+                    "ik_timeout": 0.0006,  # 每个控制周期的 IK 预算，s
+                    "ik_position_tolerance": 0.0001,  # m
+                    "ik_orientation_tolerance": 0.001,  # rad
+                    "ik_damping": 0.001,
 
                     # Gen3 7 自由度关节配置，与 gen3_7dof.yaml 一致。
                     "joint_names": [

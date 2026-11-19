@@ -26,6 +26,8 @@ struct ActuatorSample
 
 struct CycleFeedback
 {
+  uint32_t base_fault_a{0};
+  uint32_t base_fault_b{0};
   std::vector<ActuatorSample> actuators;
   double tool_pose_x{0.0};
   double tool_pose_y{0.0};
@@ -69,6 +71,7 @@ public:
   CycleFeedback enter_low_level();
   void set_control_mode(CommandMode mode);
   void clear_faults();
+  void emergency_stop();
   void exit_low_level();
 
   CycleFeedback exchange(const CycleCommand & command);

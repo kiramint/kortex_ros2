@@ -14,6 +14,13 @@
 #include "builtin_interfaces/msg/duration.hpp"
 #include "control_msgs/action/follow_joint_trajectory.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
+#include "ament_index_cpp/get_package_share_directory.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "diagnostic_msgs/msg/diagnostic_array.hpp"
+#include "kortex_bringup/cartesian_control.hpp"
+#include "kortex_bringup/cartesian_safety.hpp"
+#include "kortex_bringup/msg/servo_l.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_srvs/srv/set_bool.hpp"
@@ -52,6 +59,8 @@ const char * mode_name(CommandMode mode)
       return "velocity";
     case CommandMode::Torque:
       return "torque";
+    case CommandMode::CartesianImpedance:
+      return "cartesian_impedance";
     case CommandMode::Position:
     default:
       return "position";
@@ -66,7 +75,16 @@ CommandMode parse_mode(const std::string & text)
   if (text == "velocity") {
     return CommandMode::Velocity;
   }
-  throw std::runtime_error("control_mode must be 'position' or 'velocity'");
+  if (text == "cartesian_impedance") {
+    return CommandMode::CartesianImpedance;
+  }
+  throw std::runtime_error("control_mode must be position, velocity or cartesian_impedance");
+}
+
+JointVector joint_vector(const std::vector<double> & values)
+{
+  if (values.size() != 7) {throw std::invalid_argument("Cartesian control requires 7 joints");}
+  return Eigen::Map<const JointVector>(values.data());
 }
 
 bool within_tolerance(
@@ -92,6 +110,9 @@ public:
   : rclcpp::Node("kortex_driver")
   {
     load_parameters();
+    cartesian_ = std::make_unique<CartesianControl>(
+      urdf_path_, control_frame_, impedance_gains_, ik_options_,
+      joint_vector(lower_), joint_vector(upper_), base_frame_);
     create_interfaces();
 
     hardware_ = std::make_unique<HardwareClient>(
@@ -101,28 +122,52 @@ public:
       throw std::runtime_error("joint parameter count does not match the arm");
     }
 
+    if (is_impedance() && clear_faults_on_startup_) {hardware_->clear_faults();}
     const CycleFeedback initial = hardware_->enter_low_level();
+    if (is_impedance()) {validate_cartesian_feedback(initial);}
     initialize_state(initial);
-    RCLCPP_INFO(
-      get_logger(), "Kortex low-level session open, %d actuators, launch mode %s",
-      hardware_->actuator_count(), mode_name(startup_mode_));
+    last_position_command_ = position_;
+    cartesian_->initialize(joint_vector(position_));
+    current_cartesian_pose_ = cartesian_->forward(joint_vector(position_));
+    if (is_impedance()) {
+      active_mode_ = requested_mode_ = CommandMode::CartesianImpedance;
+      mode_atomic_.store(static_cast<int>(active_mode_));
+      // Prime the torque fields while actuators still hold position. Continue
+      // cyclic impedance commands throughout the sequential TCP mode changes,
+      // so newly enabled torque actuators never wait with a zero command.
+      try {
+        const auto primed = hardware_->exchange(make_command(steady_seconds()));
+        validate_cartesian_feedback(primed);
+        apply_feedback(primed, 0.0, 0.0);
+      } catch (...) {
+        try {hardware_->emergency_stop();} catch (...) {}
+        throw;
+      }
+    }
 
     running_ = true;
     cyclic_ = std::thread([this]() {cyclic_loop();});
     try {
-      if (startup_mode_ != CommandMode::Position && !wait_for_mode(startup_mode_)) {
+      if (is_impedance()) {
+        hardware_->set_control_mode(CommandMode::CartesianImpedance);
+        if (fault_latched_.load()) {
+          throw std::runtime_error("Impedance startup fault; restart required");
+        }
+      } else if (startup_mode_ == CommandMode::Velocity && !wait_for_mode(startup_mode_)) {
         throw std::runtime_error("timed out switching to the launch control mode");
       }
     } catch (...) {
       running_ = false;
-      if (cyclic_.joinable()) {
-        cyclic_.join();
-      }
-      if (switch_thread_.joinable()) {
-        switch_thread_.join();
+      if (cyclic_.joinable()) {cyclic_.join();}
+      if (switch_thread_.joinable()) {switch_thread_.join();}
+      if (is_impedance()) {
+        try {hardware_->emergency_stop();} catch (...) {}
       }
       throw;
     }
+    RCLCPP_INFO(
+      get_logger(), "Kortex low-level session open, %d actuators, launch mode %s",
+      hardware_->actuator_count(), mode_name(startup_mode_));
   }
 
   ~KortexDriver() override
@@ -144,9 +189,13 @@ public:
   }
 
 private:
+  bool is_impedance() const {return startup_mode_ == CommandMode::CartesianImpedance;}
+
   struct StreamValues
   {
     std::vector<double> values;
+    CartesianPose pose;
+    bool cartesian{false};
     double dt{0.0};
     double lookahead_time{0.0};
     double gain{0.0};
@@ -173,7 +222,10 @@ private:
     password_ = declare_parameter<std::string>("password", "admin");
     port_ = static_cast<uint32_t>(declare_parameter<int>("port", 10000));
     port_realtime_ = static_cast<uint32_t>(declare_parameter<int>("port_realtime", 10001));
-    startup_mode_ = parse_mode(declare_parameter<std::string>("control_mode", "position"));
+    rcl_interfaces::msg::ParameterDescriptor startup_only;
+    startup_only.read_only = true;
+    startup_only.description = "Selected at startup; restart the driver to change this parameter";
+    startup_mode_ = parse_mode(declare_parameter<std::string>("control_mode", "position", startup_only));
     requested_mode_ = startup_mode_;
     const std::string prefix = declare_parameter<std::string>("joint_prefix", "");
     cycle_hz_ = declare_parameter<double>("cycle_hz", 1000.0);
@@ -187,6 +239,32 @@ private:
     default_goal_tolerance_ = declare_parameter<double>("default_goal_tolerance", 0.01);
     trajectory_action_name_ = declare_parameter<std::string>(
       "trajectory_action_name", "follow_joint_trajectory/follow_joint_trajectory");
+
+    servol_defaults_.dt = declare_parameter<double>("servol_dt", 0.03, startup_only);
+    servol_defaults_.lookahead_time = declare_parameter<double>("servol_lookahead_time", 0.1, startup_only);
+    servol_defaults_.gain = declare_parameter<double>("servol_gain", 300.0, startup_only);
+    urdf_path_ = declare_parameter<std::string>("urdf_path",
+      ament_index_cpp::get_package_share_directory("kortex_bringup") + "/urdf/gen3_2f85.urdf", startup_only);
+    base_frame_ = declare_parameter<std::string>("base_frame", "gen3_base_link", startup_only);
+    control_frame_ = declare_parameter<std::string>("control_frame", "gen3_end_effector_link", startup_only);
+    clear_faults_on_startup_ = declare_parameter<bool>("impedance_clear_faults_on_startup", true, startup_only);
+    const auto stiffness = declare_parameter<std::vector<double>>("cartesian_stiffness",
+      {500., 500., 500., 100., 100., 100.}, startup_only);
+    const auto damping = declare_parameter<std::vector<double>>("cartesian_damping",
+      {20., 20., 20., 4.472135955, 4.472135955, 4.472135955}, startup_only);
+    if (stiffness.size() != 6 || damping.size() != 6) {
+      throw std::invalid_argument("Cartesian stiffness/damping must have 6 entries");
+    }
+    std::copy(stiffness.begin(), stiffness.end(), impedance_gains_.stiffness.begin());
+    std::copy(damping.begin(), damping.end(), impedance_gains_.damping.begin());
+    impedance_gains_.nullspace_stiffness = declare_parameter<double>("nullspace_stiffness", 5., startup_only);
+    impedance_gains_.nullspace_damping = declare_parameter<double>("nullspace_damping", 4.472135955, startup_only);
+    impedance_gains_.pseudoinverse_damping = declare_parameter<double>("pseudoinverse_damping", 0.0001, startup_only);
+    ik_options_.max_iterations = declare_parameter<int>("ik_max_iterations", 12, startup_only);
+    ik_options_.timeout = declare_parameter<double>("ik_timeout", 0.0006, startup_only);
+    ik_options_.position_tolerance = declare_parameter<double>("ik_position_tolerance", 0.0001, startup_only);
+    ik_options_.orientation_tolerance = declare_parameter<double>("ik_orientation_tolerance", 0.001, startup_only);
+    ik_options_.damping = declare_parameter<double>("ik_damping", 0.001, startup_only);
 
     // An empty brace initializer selects the ParameterDescriptor overload on Humble.
     joint_names_ = declare_parameter<std::vector<std::string>>(
@@ -207,13 +285,20 @@ private:
     {
       throw std::runtime_error("joint parameter arrays must be non-empty and the same length");
     }
-    if (cycle_hz_ < 1.0) {
+    if (!std::isfinite(cycle_hz_) || cycle_hz_ < 1.0) {
       throw std::runtime_error("cycle_hz must be at least 1");
     }
+    if (count != 7) {throw std::invalid_argument("this driver requires a Gen3 7-DoF arm");}
     specs_.resize(count);
     for (std::size_t index = 0; index < count; ++index) {
       if (!prefix.empty()) {
         joint_names_[index] = prefix + joint_names_[index];
+      }
+      if (!std::isfinite(lower[index]) || !std::isfinite(upper[index]) ||
+        lower[index] >= upper[index] || !std::isfinite(max_velocity[index]) ||
+        max_velocity[index] <= 0 || !std::isfinite(max_effort[index]) || max_effort[index] <= 0)
+      {
+        throw std::invalid_argument("joint limits, velocities and efforts must be finite and valid");
       }
       specs_[index].lower = lower[index];
       specs_[index].upper = upper[index];
@@ -241,25 +326,43 @@ private:
     servoj_sub_ = create_subscription<msg::ServoJ>(
       "/servoj", command_qos,
       [this](const msg::ServoJ::SharedPtr message) {on_servoj(message);});
+    servol_sub_ = create_subscription<msg::ServoL>(
+      "/servol", command_qos,
+      [this](const msg::ServoL::SharedPtr message) {on_servol(message);});
+    current_pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("~/current_pose", 10);
+    diagnostics_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("~/diagnostics", 10);
+    diagnostics_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this]() {publish_cartesian_state();});
     speedj_sub_ = create_subscription<msg::SpeedJ>(
       "/speedj", command_qos,
       [this](const msg::SpeedJ::SharedPtr message) {on_speedj(message);});
-    torque_sub_ = create_subscription<msg::SendTorque>(
-      "/send_torque_rt", command_qos,
-      [this](const msg::SendTorque::SharedPtr message) {on_torque(message);});
+    if (!is_impedance()) {
+      torque_sub_ = create_subscription<msg::SendTorque>(
+        "/send_torque_rt", command_qos,
+        [this](const msg::SendTorque::SharedPtr message) {on_torque(message);});
+    }
     clear_error_srv_ = create_service<std_srvs::srv::Trigger>(
       "/clear_error",
       [this](
         const std_srvs::srv::Trigger::Request::SharedPtr,
         std_srvs::srv::Trigger::Response::SharedPtr response) {on_clear_error(response);});
-    enable_torque_srv_ = create_service<std_srvs::srv::SetBool>(
-      "/enable_torque_receiver",
-      [this](
-        const std_srvs::srv::SetBool::Request::SharedPtr request,
-        std_srvs::srv::SetBool::Response::SharedPtr response) {on_enable_torque(request, response);});
+    if (!is_impedance()) {
+      enable_torque_srv_ = create_service<std_srvs::srv::SetBool>(
+        "/enable_torque_receiver",
+        [this](const std_srvs::srv::SetBool::Request::SharedPtr request,
+          std_srvs::srv::SetBool::Response::SharedPtr response) {on_enable_torque(request, response);});
+    } else {
+      emergency_stop_srv_ = create_service<std_srvs::srv::Trigger>("~/emergency_stop",
+        [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+          std_srvs::srv::Trigger::Response::SharedPtr response) {
+          estop_requested_.store(true);
+          response->success = true;
+          response->message = "Emergency stop requested; restart required to resume";
+        });
+    }
     action_server_ = rclcpp_action::create_server<FollowJointTrajectory>(
       this, trajectory_action_name_,
       [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const FollowJointTrajectory::Goal>) {
+        if (is_impedance() || fault_latched_.load()) {return rclcpp_action::GoalResponse::REJECT;}
         return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
       },
       [this](const std::shared_ptr<rclcpp_action::ServerGoalHandle<FollowJointTrajectory>>) {
@@ -313,10 +416,10 @@ private:
 
   void on_servoj(const msg::ServoJ::SharedPtr message)
   {
-    if (mode_atomic_.load() != static_cast<int>(CommandMode::Position) || trajectory_active_.load()) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000,
-        "ignoring /servoj because the arm is not in position mode or a trajectory is active");
+    if ((!is_impedance() && mode_atomic_.load() != static_cast<int>(CommandMode::Position)) ||
+      trajectory_active_.load() || fault_latched_.load()) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "ignoring /servoj in this control mode, during a trajectory or after a fault");
       return;
     }
     if (message->position.size() != specs_.size()) {
@@ -324,8 +427,47 @@ private:
         message->position.size(), specs_.size());
       return;
     }
+    for (std::size_t i = 0; i < message->position.size(); ++i) {
+      if (!std::isfinite(message->position[i]) ||
+        (is_impedance() && (message->position[i] < lower_[i] || message->position[i] > upper_[i])))
+      {
+        RCLCPP_WARN(get_logger(), "rejecting invalid ServoJ joint target");
+        return;
+      }
+    }
     std::lock_guard<std::mutex> lock(command_mutex_);
+    if (trajectory_active_.load() || fault_latched_.load()) {return;}
+    pending_servoj_.cartesian = false;
     pending_servoj_.values = message->position;
+    pending_servoj_.dt = message->dt;
+    pending_servoj_.lookahead_time = message->lookahead_time;
+    pending_servoj_.gain = message->gain;
+    pending_servoj_.stamp_sec = steady_seconds();
+    ++pending_servoj_.sequence;
+  }
+
+  void on_servol(const msg::ServoL::SharedPtr message)
+  {
+    if ((!is_impedance() && mode_atomic_.load() != static_cast<int>(CommandMode::Position)) ||
+      trajectory_active_.load() || fault_latched_.load())
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "ignoring /servol in current state");
+      return;
+    }
+    if (!message->header.frame_id.empty() && message->header.frame_id != base_frame_) {
+      RCLCPP_WARN(get_logger(), "ServoL frame must be '%s'", base_frame_.c_str());
+      return;
+    }
+    CartesianPose pose;
+    pose.position = Eigen::Vector3d(message->pose.position.x, message->pose.position.y, message->pose.position.z);
+    pose.orientation = Eigen::Quaterniond(message->pose.orientation.w, message->pose.orientation.x,
+      message->pose.orientation.y, message->pose.orientation.z);
+    if (!valid_pose(pose)) {RCLCPP_WARN(get_logger(), "rejecting invalid ServoL pose"); return;}
+    pose.orientation.normalize();
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    if (trajectory_active_.load() || fault_latched_.load()) {return;}
+    pending_servoj_.cartesian = true;
+    pending_servoj_.pose = pose;
     pending_servoj_.dt = message->dt;
     pending_servoj_.lookahead_time = message->lookahead_time;
     pending_servoj_.gain = message->gain;
@@ -371,6 +513,11 @@ private:
 
   void on_clear_error(const std_srvs::srv::Trigger::Response::SharedPtr response)
   {
+    if (is_impedance()) {
+      response->success = false;
+      response->message = "Restart impedance driver to clear faults and initialize at the current pose";
+      return;
+    }
     try {
       hardware_->clear_faults();
       reseed_.store(true);
@@ -386,6 +533,11 @@ private:
     const std_srvs::srv::SetBool::Request::SharedPtr request,
     std_srvs::srv::SetBool::Response::SharedPtr response)
   {
+    if (is_impedance()) {
+      response->success = false;
+      response->message = "Impedance mode is fixed at startup";
+      return;
+    }
     const CommandMode mode = request->data ? CommandMode::Torque : startup_mode_;
     const bool applied = wait_for_mode(mode);
     response->success = applied;
@@ -396,6 +548,7 @@ private:
 
   bool wait_for_mode(CommandMode mode)
   {
+    if (is_impedance() || mode == CommandMode::CartesianImpedance) {return false;}
     {
       std::lock_guard<std::mutex> lock(mode_mutex_);
       requested_mode_ = mode;
@@ -558,13 +711,30 @@ private:
       const double jitter_ms = std::chrono::duration<double, std::milli>(wake - scheduled).count();
       const double period_ms = std::chrono::duration<double, std::milli>(wake - previous).count();
       previous = wake;
+      if (is_impedance() && estop_requested_.load()) {
+        latch_impedance_fault("Emergency stop requested through ROS service");
+        break;
+      }
       try {
         const CycleCommand command = make_command(steady_seconds());
         const CycleFeedback feedback = hardware_->exchange(command);
+        if (is_impedance()) {
+          // Retain the faulting raw sample for diagnostics without unwrapping
+          // invalid angles or using it in the next torque computation.
+          {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            feedback_copy_ = feedback;
+          }
+          validate_cartesian_feedback(feedback);
+        }
         apply_feedback(feedback, period_ms, jitter_ms);
       } catch (const std::exception & error) {
+        if (is_impedance()) {latch_impedance_fault(error.what()); break;}
         RCLCPP_ERROR_THROTTLE(
           get_logger(), *get_clock(), 1000, "cyclic exchange failed: %s", error.what());
+      } catch (...) {
+        if (is_impedance()) {latch_impedance_fault("Unknown cyclic exception"); break;}
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "unknown cyclic exception");
       }
       scheduled += period;
       const auto now = std::chrono::steady_clock::now();
@@ -576,9 +746,24 @@ private:
     }
   }
 
+  void latch_impedance_fault(const std::string & reason)
+  {
+    fault_latched_.store(true);
+    running_.store(false);
+    std::string detail = reason;
+    try {hardware_->emergency_stop();}
+    catch (const std::exception & error) {detail += "; emergency stop RPC: " + std::string(error.what());}
+    catch (...) {detail += "; unknown emergency stop RPC exception";}
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      cartesian_status_ = detail + "; restart required";
+    }
+    RCLCPP_ERROR(get_logger(), "Impedance fault latched: %s", detail.c_str());
+  }
+
   CycleCommand make_command(double now_sec)
   {
-    poll_mode_switch();
+    if (!is_impedance()) {poll_mode_switch();}
     const bool switching = switch_running_.load();
     CommandMode mode;
     {
@@ -588,8 +773,12 @@ private:
     if (mode_entered_.exchange(false)) {
       const std::vector<double> position = position_snapshot();
       servoj_.reset(position);
+      cartesian_->reset_reference(joint_vector(position));
+      cartesian_stream_active_ = false;
+      last_position_command_ = position;
       {
         std::lock_guard<std::mutex> lock(command_mutex_);
+        servoj_sequence_ = pending_servoj_.sequence;
         pending_speed_.values.clear();
         pending_torque_.values.clear();
         pending_speed_.sequence = 0;
@@ -603,7 +792,10 @@ private:
       }
     }
     if (reseed_.exchange(false)) {
-      servoj_.reset(position_snapshot());
+      last_position_command_ = position_snapshot();
+      servoj_.reset(last_position_command_);
+      cartesian_->reset_reference(joint_vector(last_position_command_));
+      cartesian_stream_active_ = false;
     }
 
     CycleCommand command;
@@ -625,17 +817,53 @@ private:
       return command;
     }
 
+    if (mode == CommandMode::CartesianImpedance) {
+      JointVector q, dq;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        q = joint_vector(position_);
+        dq = joint_vector(velocity_);
+      }
+      accept_servoj(now_sec);
+      const auto torque = cartesian_->impedance(q, dq, 1.0 / cycle_hz_);
+      const auto limited = limit_cartesian_torque(torque, joint_vector(max_effort_));
+      command.torque_nm.assign(limited.data(), limited.data() + 7);
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        torque_saturated_ = (limited - torque).cwiseAbs().maxCoeff() > 1e-9;
+      }
+      return command;
+    }
+
     if (mode == CommandMode::Position) {
-      std::vector<double> position_command = position_snapshot();
+      std::vector<double> position_command = last_position_command_;
       std::vector<bool> saturated(count, false);
       if (!advance_trajectory(now_sec, position_command)) {
         accept_servoj(now_sec);
-        servoj_.update(
-          now_sec, 1.0 / cycle_hz_, max_velocity_, lower_, upper_, position_command, saturated);
+        if (cartesian_stream_active_) {
+          JointVector next;
+          const bool solved = cartesian_->position_step(1.0 / cycle_hz_,
+            joint_vector(last_position_command_), joint_vector(max_velocity_), next);
+          position_command.assign(next.data(), next.data() + 7);
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          cartesian_status_ = solved ? "" : cartesian_->last_ik_error();
+          if (!solved) {++ik_hold_count_;}
+        } else {
+          servoj_.update(now_sec, 1.0 / cycle_hz_, max_velocity_, lower_, upper_, position_command, saturated);
+        }
+      } else {
+        {
+          std::lock_guard<std::mutex> lock(command_mutex_);
+          servoj_sequence_ = pending_servoj_.sequence;
+        }
+        // A completed/cancelled action must not resume a stale Cartesian target.
+        cartesian_stream_active_ = false;
+        servoj_.reset(position_command);
       }
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         command_saturated_ = saturated;
+        last_position_command_ = position_command;
       }
       for (std::size_t index = 0; index < count; ++index) {
         command.position_deg[index] = rad_to_wire_deg(position_command[index]);
@@ -717,11 +945,26 @@ private:
       pending = pending_servoj_;
       servoj_sequence_ = pending_servoj_.sequence;
     }
+    const auto defaults = pending.cartesian ? servol_defaults_ :
+      ServoJParameters{servoj_dt_, servoj_lookahead_, servoj_gain_};
     const auto parameters = resolve_servoj_parameters(
-      {pending.dt, pending.lookahead_time, pending.gain},
-      {servoj_dt_, servoj_lookahead_, servoj_gain_});
-    servoj_.set_target(
-      pending.values, now_sec, parameters.dt, parameters.lookahead_time, parameters.gain);
+      {pending.dt, pending.lookahead_time, pending.gain}, defaults);
+    if (pending.cartesian || is_impedance()) {
+      if (!cartesian_stream_active_ && !is_impedance()) {
+        cartesian_->reset_reference(joint_vector(last_position_command_));
+      }
+      const auto pose = pending.cartesian ? pending.pose : cartesian_->forward(joint_vector(pending.values));
+      cartesian_->set_target(pose, parameters);
+      cartesian_stream_active_ = true;
+    } else {
+      if (cartesian_stream_active_) {servoj_.reset(last_position_command_);}
+      cartesian_stream_active_ = false;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        cartesian_status_.clear();
+      }
+      servoj_.set_target(pending.values, now_sec, parameters.dt, parameters.lookahead_time, parameters.gain);
+    }
   }
 
   std::vector<double> take_speed(double now_sec)
@@ -906,6 +1149,10 @@ private:
       const bool saturated = index < command_saturated_.size() && command_saturated_[index];
       at_limit_[index] = outside || saturated;
     }
+    if (++pose_cycle_count_ >= std::max(1, static_cast<int>(cycle_hz_ / 50.0))) {
+      pose_cycle_count_ = 0;
+      current_cartesian_pose_ = cartesian_->forward(joint_vector(position_));
+    }
   }
 
   void publish_joint_state()
@@ -980,6 +1227,65 @@ private:
     message.at_virtual_limit = at_limit_;
     robot_state_pub_->publish(message);
   }
+
+  void publish_cartesian_state()
+  {
+    geometry_msgs::msg::PoseStamped pose;
+    diagnostic_msgs::msg::DiagnosticArray diagnostics;
+    pose.header.stamp = now();
+    pose.header.frame_id = base_frame_;
+    diagnostics.header = pose.header;
+    diagnostic_msgs::msg::DiagnosticStatus status;
+    status.name = "kortex_driver/cartesian_control";
+    status.hardware_id = robot_ip_;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      pose.pose.position.x = current_cartesian_pose_.position.x();
+      pose.pose.position.y = current_cartesian_pose_.position.y();
+      pose.pose.position.z = current_cartesian_pose_.position.z();
+      pose.pose.orientation.x = current_cartesian_pose_.orientation.x();
+      pose.pose.orientation.y = current_cartesian_pose_.orientation.y();
+      pose.pose.orientation.z = current_cartesian_pose_.orientation.z();
+      pose.pose.orientation.w = current_cartesian_pose_.orientation.w();
+      status.level = fault_latched_.load() ? diagnostic_msgs::msg::DiagnosticStatus::ERROR :
+        (!cartesian_status_.empty() || torque_saturated_ ? diagnostic_msgs::msg::DiagnosticStatus::WARN :
+        diagnostic_msgs::msg::DiagnosticStatus::OK);
+      status.message = cartesian_status_.empty() ? "running" : cartesian_status_;
+      const auto add = [&status](const std::string & key, const std::string & value) {
+          diagnostic_msgs::msg::KeyValue item; item.key = key; item.value = value; status.values.push_back(item);
+        };
+      add("fault_latched", fault_latched_.load() ? "true" : "false");
+      add("torque_saturated", torque_saturated_ ? "true" : "false");
+      add("ik_hold_count", std::to_string(ik_hold_count_));
+      add("cycle_period_ms", std::to_string(cycle_period_ms_));
+      add("base_fault_a", std::to_string(feedback_copy_.base_fault_a));
+      add("base_fault_b", std::to_string(feedback_copy_.base_fault_b));
+    }
+    current_pose_pub_->publish(pose);
+    diagnostics.status.push_back(status);
+    diagnostics_pub_->publish(diagnostics);
+  }
+
+  std::unique_ptr<CartesianControl> cartesian_;
+  ServoJParameters servol_defaults_;
+  ImpedanceGains impedance_gains_;
+  IKOptions ik_options_;
+  std::string urdf_path_, base_frame_, control_frame_;
+  bool clear_faults_on_startup_{true};
+  bool cartesian_stream_active_{false};
+  std::vector<double> last_position_command_;
+  std::atomic<bool> fault_latched_{false};
+  std::atomic<bool> estop_requested_{false};
+  CartesianPose current_cartesian_pose_;
+  std::string cartesian_status_;
+  uint64_t ik_hold_count_{0};
+  int pose_cycle_count_{0};
+  bool torque_saturated_{false};
+  rclcpp::Subscription<msg::ServoL>::SharedPtr servol_sub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr current_pose_pub_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_pub_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr emergency_stop_srv_;
+  rclcpp::TimerBase::SharedPtr diagnostics_timer_;
 
   std::string robot_ip_;
   std::string username_;

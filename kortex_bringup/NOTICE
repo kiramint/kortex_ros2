@@ -1,0 +1,7 @@
+The Cartesian impedance equations and gen3_2f85.urdf were adapted from the
+locally provided kortex_bringup_api package, version 0.1.0, which declares
+Apache-2.0 licensing (maintainer: wheeltec).
+Original source: /home/wheeltec/kira/kortex_ros2_api/kortex_bringup_api
+The controller namespace and integration were changed; the impedance equations
+were preserved. New ServoL reference generation, IK, mode isolation and effort
+limiting are implemented in kortex_bringup. See LICENSE-APACHE-2.0.
