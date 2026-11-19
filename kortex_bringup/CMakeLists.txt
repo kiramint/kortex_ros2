@@ -109,7 +109,7 @@ if(BUILD_TESTING)
   endforeach()
 endif()
 
-install(DIRECTORY launch config urdf DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY launch config urdf docs DESTINATION share/${PROJECT_NAME})
 install(FILES README.md LICENSE-APACHE-2.0 NOTICE DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS
   scripts/servoj_wrist_reciprocate.py
