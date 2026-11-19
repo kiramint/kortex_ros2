@@ -26,6 +26,7 @@ def generate_launch_description():
                 {
                     "robot_ip": robot_ip,
                     "control_mode": control_mode,
+                    "trajectory_action_name": "kortex_controller/follow_joint_trajectory"
                 },
             ],
         ),
