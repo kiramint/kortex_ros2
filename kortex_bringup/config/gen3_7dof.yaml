@@ -1,0 +1,28 @@
+kortex_driver:
+  ros__parameters:
+    robot_ip: "192.168.1.10"
+    username: "admin"
+    password: "admin"
+    port: 10000
+    port_realtime: 10001
+    # position or velocity. Torque is selected at runtime with /enable_torque_receiver.
+    control_mode: "position"
+    joint_prefix: ""
+    cycle_hz: 1000.0
+    joint_state_publish_rate: 100.0
+    robot_state_publish_rate: 50.0
+    speedj_timeout: 0.1
+    torque_timeout: 0.05
+    servoj_dt: 0.001
+    servoj_lookahead_time: 0.1
+    servoj_gain: 300.0
+    default_goal_tolerance: 0.01
+    trajectory_action_name: "follow_joint_trajectory/follow_joint_trajectory"
+    # Gen3 7 dof. Joints 1, 3, 5 and 7 fold into ±180 deg at startup and then
+    # track out to ±360 deg. Joints 2, 4 and 6 keep their mechanical limits.
+    joint_names: ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6", "joint_7"]
+    unlimited_rotation: [1, 0, 1, 0, 1, 0, 1]
+    lower_limits: [-6.28318530718, -2.24, -6.28318530718, -2.57, -6.28318530718, -2.09, -6.28318530718]
+    upper_limits: [6.28318530718, 2.24, 6.28318530718, 2.57, 6.28318530718, 2.09, 6.28318530718]
+    max_velocity: [1.3963, 1.3963, 1.3963, 1.3963, 1.2218, 1.2218, 1.2218]
+    max_effort: [39.0, 39.0, 39.0, 39.0, 9.0, 9.0, 9.0]
