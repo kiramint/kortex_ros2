@@ -30,7 +30,9 @@ flowchart LR
 | `servoj.cpp` | 字段默认值解析、连续关节参考及滤波 |
 | `trajectory_sampler.cpp` | 轨迹准备和 Hermite 采样 |
 | `cartesian_control.cpp` | 笛卡尔参考、模型 FK、近似 SRS 候选及真实 URDF 数值精修 |
+| `arm_model.cpp` | 从 URDF 建立七自由度约化模型，正装重力固定为 `(0, 0, -9.81)` |
 | `cartesian_impedance_controller.cpp` | 沿用参考包的阻抗、非线性动力学和零空间计算 |
+| `ee_force_estimator.cpp`、`ee_force_estimator_node.cpp` | 用同一模型和关节力矩估计末端受力；不发送控制指令 |
 | `include/kortex_bringup/cartesian_safety.hpp` | 阻抗反馈有效性与合成力矩限幅 |
 | `kortex_moveit/config` | 规划模型、SRDF、运动学和 action 映射 |
 
@@ -52,7 +54,9 @@ ROS 回调验证并复制命令到受锁保护的待处理槽。ServoJ 与 Servo
 
 新增控制分支时需明确其启动/切换策略、接受的消息、停发行为、输入验证、输出限幅和故障恢复，再同步接口、参数与测试。不要在 1 kHz 路径引入远程 IK RPC；不要把近似解析候选跳过真实模型验算直接发送。
 
-模型或工具变化需同时核对可视化、MoveIt、FK/IK 和动力学。`joint_prefix` 只影响对外关节名；内部阻抗模型仍使用 `gen3_joint_1..7`，不是靠 prefix 自动构建 TF 映射。
+模型或工具变化需同时核对可视化、MoveIt、FK/IK、阻抗动力学和末端受力估计。`joint_prefix` 只影响对外关节名，不是靠 prefix 自动构建 TF 映射。阻抗模型使用 `gen3_joint_1..7`。受力估计接受 `joint_1..7` 或 `gen3_joint_1..7`。
+
+末端受力估计是独立节点 `ee_force_estimator`。它只读 `/joint_states` 和 URDF，用 Pinocchio 的 RNEA 与末端雅可比估计 `tool_frame` 下的力旋量和力的范数。它不进入驱动的模式分支，也不向机械臂发送指令。
 
 ## 构建与来源
 

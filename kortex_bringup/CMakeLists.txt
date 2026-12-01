@@ -44,14 +44,27 @@ target_compile_features(kortex_control PUBLIC cxx_std_17)
 set_target_properties(kortex_control PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(kortex_cartesian STATIC
+  src/arm_model.cpp
   src/cartesian_impedance_controller.cpp
   src/cartesian_control.cpp
+  src/ee_force_estimator.cpp
 )
 target_include_directories(kortex_cartesian PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(kortex_cartesian PUBLIC cxx_std_17)
 target_link_libraries(kortex_cartesian PUBLIC kortex_control pinocchio::pinocchio)
 set_target_properties(kortex_cartesian PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_executable(ee_force_estimator src/ee_force_estimator_node.cpp)
+target_compile_features(ee_force_estimator PUBLIC cxx_std_17)
+target_link_libraries(ee_force_estimator kortex_cartesian)
+ament_target_dependencies(ee_force_estimator
+  rclcpp
+  sensor_msgs
+  geometry_msgs
+  std_msgs
+)
+install(TARGETS ee_force_estimator DESTINATION lib/${PROJECT_NAME})
 
 # The vendored Kortex archive is Linux aarch64. The pure control library and
 # its tests still build on other hosts.
@@ -101,10 +114,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_servoj kortex_control)
   ament_add_gtest(test_trajectory test/test_trajectory.cpp)
   target_link_libraries(test_trajectory kortex_control)
-  foreach(test_name test_cartesian_impedance_controller test_cartesian_control)
+  foreach(test_name test_cartesian_impedance_controller test_cartesian_control test_ee_force_estimator)
     ament_add_gtest(${test_name} test/${test_name}.cpp)
     target_compile_definitions(${test_name} PRIVATE
-      TEST_URDF_PATH="${CMAKE_CURRENT_SOURCE_DIR}/urdf/gen3_2f85.urdf")
+      TEST_URDF_PATH="${CMAKE_CURRENT_SOURCE_DIR}/urdf/gen3_2f85.urdf"
+      TEST_GEN3_ONLY_URDF_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../kortex_description/robots/gen3_only.urdf")
     target_link_libraries(${test_name} kortex_cartesian)
   endforeach()
 endif()

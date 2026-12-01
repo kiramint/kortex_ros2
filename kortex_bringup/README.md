@@ -10,6 +10,7 @@ Gen3 7 自由度低层 ROS 2 驱动。通过 Kortex TCP/UDP 会话直接控制�
 | 话题、服务、action、QoS 和单位 | [接口参考](docs/interfaces.md) |
 | 全部驱动参数和配置优先级 | [参数参考](docs/parameters.md) |
 | ServoJ 调参、ServoL、混合 IK 和阻抗 | [流式控制](docs/servo-control.md) |
+| 由关节力矩估计末端受力 | [接口参考](docs/interfaces.md) 的末端受力估计 |
 
 仓库级的安装、MoveIt、模型、测试及历史验证记录从仓库根目录 `README.md` 和 `docs/README.md` 进入。本包内 `docs/` 随构建安装到包的 share 目录，便于在目标机器查询控制接口。
 

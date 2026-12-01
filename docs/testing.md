@@ -20,11 +20,12 @@ colcon test-result --test-result-base build/kortex_bringup --verbose
 | `test_servoj.cpp` | 消息参数优先级、无效字段回退、连续目标、速度与位置限幅 |
 | `test_trajectory.cpp` | 轨迹插值、时间和限位检查 |
 | `test_cartesian_impedance_controller.cpp` | 七自由度约化模型、平衡点动力学、平移/旋转误差力矩 |
+| `test_ee_force_estimator.cpp` | 正装重力、两种关节命名、URDF 质量守恒、静/动力学零外力、已知外力恢复、非法输入 |
 | `test_cartesian_control.cpp` | FK/IK、多圈分支、近奇异/限位、超时保持、连续参考、速度限制、公式一致性、力矩/反馈检查及求解时间基准 |
 | `test_ros_interfaces.py` | 全部自定义消息的 Python 原生类型支持加载 |
 | `test_servoj_wrist.py` | 测试脚本轨迹、方向及速度约束 |
 
-当前 29 个 C++ 用例加 1 个 ROS Python 加载用例由 colcon 运行；另有 4 个脚本 unittest。colcon 汇总还计入 CTest 套件记录，因此显示 36 项，不等于独立 GTest 用例数。
+当前 36 个 C++ 用例加 1 个 ROS Python 加载用例由 colcon 运行；另有 4 个脚本 unittest。colcon 汇总还计入 CTest 套件记录，因此显示 44 项，不等于独立 GTest 用例数。
 
 ## 配置与模型检查
 

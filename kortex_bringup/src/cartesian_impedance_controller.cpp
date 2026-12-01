@@ -1,20 +1,16 @@
 // Adapted from kortex_bringup_api (Apache-2.0); control equations preserved.
+#include "kortex_bringup/arm_model.hpp"
 #include "kortex_bringup/cartesian_impedance_controller.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <stdexcept>
-#include <unordered_set>
-#include <vector>
 
 #include <Eigen/Cholesky>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
-#include <pinocchio/algorithm/model.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
-#include <pinocchio/parsers/urdf.hpp>
 #include <pinocchio/spatial/explog.hpp>
 
 namespace kortex_bringup
@@ -25,42 +21,13 @@ namespace
 
 constexpr double kPi = 3.14159265358979323846;
 
-const std::unordered_set<std::string> kArmJointNames = {
-  "gen3_joint_1", "gen3_joint_2", "gen3_joint_3", "gen3_joint_4",
-  "gen3_joint_5", "gen3_joint_6", "gen3_joint_7"};
-
 }  // namespace
-
-pinocchio::Model CartesianImpedanceController::buildArmModel(const std::string & urdf_path)
-{
-  pinocchio::Model full_model;
-  pinocchio::urdf::buildModel(urdf_path, full_model);
-
-  std::vector<pinocchio::JointIndex> joints_to_lock;
-  for (pinocchio::JointIndex joint_id = 1;
-    joint_id < static_cast<pinocchio::JointIndex>(full_model.njoints); ++joint_id)
-  {
-    if (kArmJointNames.count(full_model.names[joint_id]) == 0) {
-      joints_to_lock.push_back(joint_id);
-    }
-  }
-
-  const Eigen::VectorXd reference_configuration = pinocchio::neutral(full_model);
-  pinocchio::Model arm_model = pinocchio::buildReducedModel(
-    full_model, joints_to_lock, reference_configuration);
-
-  if (arm_model.nv != kArmDof) {
-    throw std::runtime_error(
-            "Expected a 7-DoF reduced arm model, got nv=" + std::to_string(arm_model.nv));
-  }
-  return arm_model;
-}
 
 CartesianImpedanceController::CartesianImpedanceController(
   const std::string & urdf_path,
   const std::string & control_frame,
   const Gains & gains)
-: model_(buildArmModel(urdf_path)),
+: model_(buildReducedArmModel(urdf_path)),
   data_(model_),
   control_frame_id_(model_.getFrameId(control_frame)),
   gains_(gains),

@@ -51,8 +51,6 @@ public:
   static double wrapToPi(double radians);
 
 private:
-  static pinocchio::Model buildArmModel(const std::string & urdf_path);
-
   pinocchio::Model model_;
   pinocchio::Data data_;
   pinocchio::FrameIndex control_frame_id_;

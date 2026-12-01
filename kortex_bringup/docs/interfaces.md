@@ -92,3 +92,31 @@ ros2 topic echo /kortex_driver/diagnostics --once
 ros2 service list -t
 ros2 action list -t
 ```
+
+## 末端受力估计
+
+独立节点 `ee_force_estimator` 不由 `kortex_driver` 创建，也不向机械臂发送指令。当前 launch 使用 `kortex_description` 的 `gen3_only.urdf`。质量、质心和惯量来自该 URDF。臂关节可以叫 `joint_1..7` 或 `gen3_joint_1..7`；其余关节锁在 URDF 中性位，惯性留在七自由度约化模型中。机械臂正装，重力固定为基座坐标系 `(0, 0, -9.81)` m/s²，不是参数。
+
+```bash
+ros2 launch kortex_bringup ee_force_estimator.launch.py
+```
+
+与驱动同时运行。话题使用绝对名称，QoS 为深度 10 的可靠默认值，与 `/joint_states` 的发布端一致。
+
+| 名称 | 方向 | ROS 类型 | 说明 |
+| --- | --- | --- | --- |
+| `/joint_states` | 订阅 | `sensor_msgs/msg/JointState` | 位置 rad、速度 rad/s、力矩 N·m |
+| `/ee_wrench` | 发布 | `geometry_msgs/msg/WrenchStamped` | `header.frame_id` 为 `estimation_frame`。力 N，力矩 N·m，均在该坐标系下 |
+| `/ee_force_magnitude` | 发布 | `std_msgs/msg/Float64` | 力的欧氏范数，N，不含力矩 |
+
+`/ee_wrench` 是环境作用在 `estimation_frame` 原点上的力旋量，力与力矩都用该坐标系的轴表示。当前 launch 的帧是 `tool_frame`。方程为 `rnea(q, q̇, q̈) = -τ_measured + J^T F_ext`。`τ_measured` 是 `/joint_states.effort`，即 Kinova 反馈里作用在执行器上的力矩，与 RNEA 的执行器力矩相差一个负号。`/joint_states` 没有加速度：节点对速度做一阶低通，再用后向差分得到 `q̈`。第一帧只初始化滤波器。时间戳不前进，或间隔大于 0.2 s 时不发布；长间隔会重新初始化滤波器。缺关节、非有限数值或求解失败时不发布。
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `urdf_path` | launch 指向 `kortex_description` 的 `gen3_only.urdf` | 空路径拒绝启动 |
+| `estimation_frame` | `tool_frame` | 力旋量的作用点与坐标轴，必须存在于 URDF。`gen3_2f85.urdf` 中对应 `gen3_end_effector_link` |
+| `joint_names` | `joint_1` … `joint_7` | 与模型中的 `joint_1..7` 或 `gen3_joint_1..7` 顺序一致。驱动设置了 `joint_prefix` 时，这里要使用带前缀的对外关节名 |
+| `velocity_filter_cutoff_hz` | `5.0` | 速度低通，Hz；数值滤波，不是惯性参数 |
+| `jacobian_damping` | `1e-4` | 雅可比阻尼最小二乘；近奇异时把力估计偏小 |
+
+URDF 的臂关节没有摩擦或阻尼。静止时留下的残余力来自模型误差和未建模摩擦。力若作用在指尖而不是 `estimation_frame`，发布的范数是该帧上的等效力。
